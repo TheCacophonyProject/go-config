@@ -552,6 +552,120 @@ updated = ` + older + `
 	}
 }
 
+func TestSyncTrapFromPortal(t *testing.T) {
+	// The trap's own config, sent to it by tc2-hat-comms, and the durations
+	// aren't synced.
+	s, api := newSyncService(t, `
+[trap]
+config = {cage_doors = 2}
+trap-duration = "5m"
+protect-duration = "1h"
+updated = `+older+`
+`, map[string]any{
+		"trap": map[string]any{
+			"enabled":      true,
+			"defaultState": "safe",
+			"target":       map[string]any{"possum": 80, "cat": 75},
+			"protect":      map[string]any{"kiwi": 80},
+			"updated":      newer,
+		},
+	})
+	require.NoError(t, s.sync())
+	trap := unmarshalSection[config.Trap](t, s, config.TrapKey)
+	assert.True(t, trap.Enabled)
+	assert.Equal(t, config.TrapSafe, trap.DefaultState)
+	assert.Equal(t, map[string]int32{"possum": 80, "cat": 75}, trap.TargetSpecies)
+	assert.Equal(t, map[string]int32{"kiwi": 80}, trap.ProtectSpecies)
+	assert.Equal(t, map[string]any{"cage_doors": int64(2)}, trap.Config)
+
+	// A species is removed, and the protect list left out, which clears it.
+	api.settings["trap"] = map[string]any{
+		"enabled":      false,
+		"defaultState": "armed",
+		"target":       map[string]any{"possum": 80},
+		"updated":      time.Now().Add(time.Hour).Format(time.RFC3339Nano),
+	}
+	require.NoError(t, s.sync())
+	trap = unmarshalSection[config.Trap](t, s, config.TrapKey)
+	assert.False(t, trap.Enabled)
+	assert.Equal(t, config.TrapArmed, trap.DefaultState)
+	assert.Equal(t, map[string]int32{"possum": 80}, trap.TargetSpecies)
+	assert.Empty(t, trap.ProtectSpecies)
+	assert.Equal(t, map[string]any{"cage_doors": int64(2)}, trap.Config)
+	assert.Equal(t, 5*time.Minute, trap.TrapDuration)
+	assert.Equal(t, time.Hour, trap.ProtectDuration)
+}
+
+func TestSyncTrapToPortal(t *testing.T) {
+	s, api := newSyncService(t, `
+[trap]
+enabled = true
+default-state = "safe"
+target-species = {possum = 80, rodent = 60}
+config = {cage_doors = 2}
+updated = `+newer+`
+`, map[string]any{
+		"trap": map[string]any{"enabled": false, "target": map[string]any{"cat": 80}, "updated": older},
+	})
+	require.NoError(t, s.sync())
+	assert.Equal(t, map[string]any{
+		"enabled":      true,
+		"defaultState": "safe",
+		"target":       map[string]any{"possum": float64(80), "rodent": float64(60)},
+		// The API requires both lists, so an empty one is sent too.
+		"protect": map[string]any{},
+		"updated": "2025-06-01T00:00:00.123Z",
+	}, api.uploaded["trap"])
+	assert.Equal(t, api.uploaded["trap"], api.settings["trap"])
+
+	// Just enabled on the device, with the default state.
+	s, api = newSyncService(t, `
+[trap]
+enabled = true
+updated = `+newer+`
+`, nil)
+	require.NoError(t, s.sync())
+	assert.Equal(t, map[string]any{
+		"enabled":      true,
+		"defaultState": "armed",
+		"target":       map[string]any{},
+		"protect":      map[string]any{},
+		"updated":      "2025-06-01T00:00:00.123Z",
+	}, api.uploaded["trap"])
+}
+
+func TestSyncIgnoresInvalidAPITrapSettings(t *testing.T) {
+	deviceConfig := `
+[trap]
+enabled = true
+default-state = "safe"
+target-species = {possum = 80}
+updated = ` + older + `
+`
+	for name, invalid := range map[string]map[string]any{
+		"default state":       {"defaultState": "maybe"},
+		"confidence too high": {"target": map[string]any{"possum": 101}},
+		"negative confidence": {"protect": map[string]any{"kiwi": -1}},
+		"fractional":          {"target": map[string]any{"possum": 80.5}},
+		"confidence string":   {"target": map[string]any{"possum": "high"}},
+		"species list":        {"target": []any{"possum"}},
+		"trap and protect":    {"target": map[string]any{"kiwi": 80}, "protect": map[string]any{"kiwi": 80}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid["enabled"] = false
+			invalid["updated"] = newer
+			s, _ := newSyncService(t, deviceConfig, map[string]any{"trap": invalid})
+			require.NoError(t, s.sync())
+
+			trap := unmarshalSection[config.Trap](t, s, config.TrapKey)
+			assert.True(t, trap.Enabled)
+			assert.Equal(t, config.TrapSafe, trap.DefaultState)
+			assert.Equal(t, map[string]int32{"possum": 80}, trap.TargetSpecies)
+			assert.Empty(t, trap.ProtectSpecies)
+		})
+	}
+}
+
 func TestReadCurrentSettingsAfterSectionRemoved(t *testing.T) {
 	s, _ := newSyncService(t, `
 [windows]

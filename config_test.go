@@ -516,11 +516,11 @@ func TestOverwritingMaps(t *testing.T) {
 	require.NoError(t, err)
 
 	// Make multiple writes to a map
-	config1 := map[string]any{"comms": map[string]any{"trap-species": map[string]any{"dog": int64(90)}}}
-	config2 := map[string]any{"comms": map[string]any{"trap-species": map[string]any{"cat": int64(90)}}}
+	config1 := map[string]any{"trap": map[string]any{"target-species": map[string]any{"dog": int64(90)}}}
+	config2 := map[string]any{"trap": map[string]any{"target-species": map[string]any{"cat": int64(90)}}}
 	err = conf.SetMultipleSections(config1)
 	require.NoError(t, err)
-	//conf.Unset("comms.trap-species")
+	//conf.Unset("trap.target-species")
 	err = conf.SetMultipleSections(config2)
 	require.NoError(t, err)
 
@@ -530,7 +530,7 @@ func TestOverwritingMaps(t *testing.T) {
 
 	configExpected := config2
 	actualConfig := conf.v.AllSettings()
-	delete(actualConfig["comms"].(map[string]any), "updated")
+	delete(actualConfig["trap"].(map[string]any), "updated")
 
 	require.Equal(t, configExpected, actualConfig)
 }
