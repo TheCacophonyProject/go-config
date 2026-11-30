@@ -560,9 +560,9 @@ func (s *SyncService) filterUnchangedSettings(mappedSettings, deviceSettings map
 
 			// Taking the same settings again would only write the config again,
 			// restarting the services that use it. This happens as times are kept
-			// to different precisions: the config keeps them to the second, though
-			// the device can upload them to the nanosecond, and the web portal to
-			// the millisecond, so the API's can look newer.
+			// to different precisions: older software writes the config's to the
+			// second, though the device can upload them to the nanosecond, and the
+			// web portal to the millisecond, so the API's can look newer.
 			if sameSettings(section, mappedSection, deviceSection) {
 				log.Printf("Filtering out section %s: the device has the same settings", section.Key)
 				continue
