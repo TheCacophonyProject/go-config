@@ -208,6 +208,11 @@ var ConfigSections = Sections{
 				MapKey:    "use-low-power-mode",
 			},
 			{
+				APIKey:    "instantClassify",
+				ConfigKey: "InstantClassify",
+				MapKey:    "instant-classify",
+			},
+			{
 				APIKey:    "updated",
 				ConfigKey: "Updated",
 				MapKey:    "updated",

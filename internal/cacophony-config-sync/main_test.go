@@ -436,7 +436,7 @@ updated = `+newer+`
 
 	assert.Equal(t, map[string]any{
 		// false is sent, so that the API can be changed to it.
-		"thermalRecording": map[string]any{"useLowPowerMode": false, "updated": "2025-06-01T00:00:00.123Z"},
+		"thermalRecording": map[string]any{"useLowPowerMode": false, "instantClassify": false, "updated": "2025-06-01T00:00:00.123Z"},
 		"windows":          map[string]any{"startRecording": "09:00", "stopRecording": "17:00", "updated": "2025-06-01T00:00:00.123Z"},
 		// A zero seed is left out, as it is when the portal hasn't set one.
 		"audioRecording": map[string]any{"audioMode": "AudioAndThermal", "updated": "2025-06-01T00:00:00.123Z"},
@@ -445,6 +445,37 @@ updated = `+newer+`
 	windows := unmarshalSection[config.Windows](t, s, config.WindowsKey)
 	assert.Equal(t, "09:00", windows.StartRecording)
 	assert.Equal(t, parseTime(newer), windows.Updated, "the device's settings are left as they were")
+}
+
+func TestSyncInstantClassifyFromAPI(t *testing.T) {
+	// Medium power mode is low power mode with instant classify.
+	s, _ := newSyncService(t, `
+[thermal-recorder]
+use-low-power-mode = false
+instant-classify = false
+updated = `+older+`
+`, map[string]any{
+		"thermalRecording": map[string]any{"useLowPowerMode": true, "instantClassify": true, "updated": newer},
+	})
+	require.NoError(t, s.sync())
+	thermal := unmarshalSection[config.ThermalRecorder](t, s, config.ThermalRecorderKey)
+	assert.True(t, thermal.UseLowPowerMode)
+	assert.True(t, thermal.InstantClassify)
+}
+
+func TestSyncInstantClassifyToAPI(t *testing.T) {
+	s, api := newSyncService(t, `
+[thermal-recorder]
+use-low-power-mode = true
+instant-classify = true
+updated = `+newer+`
+`, map[string]any{
+		"thermalRecording": map[string]any{"useLowPowerMode": false, "instantClassify": false, "updated": older},
+	})
+	require.NoError(t, s.sync())
+	assert.Equal(t, map[string]any{
+		"thermalRecording": map[string]any{"useLowPowerMode": true, "instantClassify": true, "updated": "2025-06-01T00:00:00.123Z"},
+	}, api.uploaded)
 }
 
 func TestSyncSkipsSectionsNeverUpdated(t *testing.T) {
