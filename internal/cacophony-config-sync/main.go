@@ -187,6 +187,7 @@ var ConfigSections = Sections{
 }
 
 type CacophonyAPIInterface interface {
+	DeviceID() int
 	GetDeviceSettings() (map[string]any, error)
 	UpdateDeviceSettings(settings map[string]any) (map[string]any, error)
 }
@@ -221,9 +222,9 @@ func isNetworkError(err error) bool {
 // connectToAPI will keep trying to make an API client while it is failing
 // because of the internet connection, so that a temporary internet issue
 // doesn't stop the service from starting.
-func connectToAPI() (*api.CacophonyAPI, error) {
+func connectToAPI() (CacophonyAPIInterface, error) {
 	for {
-		apiClient, err := api.New()
+		apiClient, err := newAPIClient()
 		if err == nil {
 			return apiClient, nil
 		}
@@ -233,6 +234,32 @@ func connectToAPI() (*api.CacophonyAPI, error) {
 		log.Warnf("Failed to create API client because of a network issue, trying again in %v: %v", apiErrorRetryInterval, err)
 		time.Sleep(apiErrorRetryInterval)
 	}
+}
+
+// newAPIClient authenticates with the API as the device in the config file.
+var newAPIClient = func() (CacophonyAPIInterface, error) {
+	return api.New()
+}
+
+// checkDeviceID makes a new API client if the device in the config file is not
+// the one the current client is for. Reregistering the device, as Sidekick does
+// when moving it to another group, gives it a new id and password, and the old
+// client would carry on syncing settings with the old device.
+func (s *SyncService) checkDeviceID() error {
+	var device config.Device
+	if err := s.config.Unmarshal(config.DeviceKey, &device); err != nil {
+		return err
+	}
+	if device.ID == s.apiClient.DeviceID() {
+		return nil
+	}
+	log.Infof("Device id changed from %d to %d, authenticating as the new device", s.apiClient.DeviceID(), device.ID)
+	apiClient, err := newAPIClient()
+	if err != nil {
+		return fmt.Errorf("failed to create API client: %w", err)
+	}
+	s.apiClient = apiClient
+	return nil
 }
 
 func NewSyncService() (*SyncService, error) {
@@ -319,6 +346,10 @@ func (s *SyncService) syncSettings() error {
 	deviceSettings, err := s.readCurrentSettings()
 	if err != nil {
 		return fmt.Errorf("failed to read current settings: %v", err)
+	}
+	// readCurrentSettings has reloaded the config file.
+	if err := s.checkDeviceID(); err != nil {
+		return err
 	}
 	log.Printf("Device Settings: %+v", deviceSettings)
 
