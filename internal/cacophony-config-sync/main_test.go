@@ -717,3 +717,12 @@ func TestSyncWritesConfigOnce(t *testing.T) {
 	assert.Equal(t, "22:00", unmarshalSection[config.Windows](t, s, config.WindowsKey).StartRecording)
 	assert.Equal(t, "AudioOnly", unmarshalSection[config.AudioRecording](t, s, config.AudioRecordingKey).AudioMode)
 }
+
+func TestSyncDelayArg(t *testing.T) {
+	args, err := procArgs(nil)
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, args.SyncDelay)
+	args, err = procArgs([]string{"--sync-delay", "100ms"})
+	require.NoError(t, err)
+	assert.Equal(t, 100*time.Millisecond, args.SyncDelay)
+}

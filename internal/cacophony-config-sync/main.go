@@ -771,6 +771,7 @@ var (
 )
 
 type Args struct {
+	SyncDelay time.Duration `arg:"--sync-delay" default:"10s" help:"how long to wait after the config file changes before syncing, restarting if it changes again"`
 	logging.LogArgs
 }
 
@@ -808,7 +809,7 @@ func Run(inputArgs []string, ver string) error {
 	log.Info("Running version: ", version)
 
 	// Making runSyncChannel, string returned is the reason for the sync.
-	runSyncChannel := makeSyncChannel()
+	runSyncChannel := makeSyncChannel(args.SyncDelay)
 
 	syncService, err := NewSyncService()
 	if err != nil {
@@ -860,7 +861,7 @@ func Run(inputArgs []string, ver string) error {
 	}
 }
 
-func makeSyncChannel() chan string {
+func makeSyncChannel(syncDelay time.Duration) chan string {
 	// Make channel that will trigger a sync, the string is the reason for the sync.
 	c := make(chan string, 10)
 
@@ -911,13 +912,13 @@ func makeSyncChannel() chan string {
 		fileChange := false
 		for {
 			// This select with the timeout is used so if the config file is changed, it will wait
-			// 10 seconds before triggering the sync, and any more config changes will restart the timer.
+			// syncDelay before triggering the sync, and any more config changes will restart the timer.
 			// This is so you won't get lots of sync calls when someone is on sidekick and changing the config lots
 			select {
 			case <-fsEvents:
 				fileChange = true
-				log.Info("Config file changes, waiting 10 seconds until triggering sync.")
-			case <-time.After(10 * time.Second):
+				log.Infof("Config file changes, waiting %v until triggering sync.", syncDelay)
+			case <-time.After(syncDelay):
 				if fileChange {
 					log.Info("Triggering sync from config change.")
 					c <- "config file changed"
