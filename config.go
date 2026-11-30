@@ -46,6 +46,10 @@ type Config struct {
 	fileLock  *flock.Flock
 	AutoWrite bool
 	mu        sync.Mutex
+	// unwritten is true when changes have been set in memory but not yet written to the
+	// file. update() leaves the in-memory settings alone until write() or Reload()
+	// clears it.
+	unwritten bool
 }
 
 const (
@@ -290,7 +294,15 @@ func (c *Config) Update() error {
 	// Run actual target function
 	return c.update()
 }
+
+// update re-reads the config file so that changes made by other processes are seen.
+// It does nothing while there are changes that have been set but not yet written
+// (AutoWrite is off): re-reading would replace them with what is on disk, so only the
+// last of several sets made before a Write would survive.
 func (c *Config) update() error {
+	if c.unwritten {
+		return nil
+	}
 	return c.readInConfig()
 }
 
@@ -304,6 +316,7 @@ func (c *Config) Reload() error {
 	c.v = viper.New()
 	c.v.SetFs(fs)
 	c.v.SetConfigFile(configFile)
+	c.unwritten = false
 	return c.readInConfig()
 }
 
@@ -357,6 +370,7 @@ func (c *Config) unset(key string) error {
 		return err
 	}
 	c.v.Set(path[0]+".updated", now())
+	c.unwritten = true
 	return nil
 }
 
@@ -427,7 +441,11 @@ func (c *Config) write() error {
 		return err
 	}
 	defer c.fileLock.Unlock()
-	return c.v.WriteConfig()
+	if err := c.v.WriteConfig(); err != nil {
+		return err
+	}
+	c.unwritten = false
+	return nil
 }
 
 func notSectionKeyError(key string) error {
@@ -456,6 +474,7 @@ func (c *Config) validateAndSet(key string, value interface{}) error {
 
 	c.v.Set(key, value)
 	c.v.Set(section+".updated", now())
+	c.unwritten = true
 	return nil
 }
 
