@@ -18,6 +18,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 package cacophonyconfigsync
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -556,6 +558,16 @@ func (s *SyncService) filterUnchangedSettings(mappedSettings, deviceSettings map
 				continue
 			}
 
+			// Taking the same settings again would only write the config again,
+			// restarting the services that use it. This happens as times are kept
+			// to different precisions: the config keeps them to the second, though
+			// the device can upload them to the nanosecond, and the web portal to
+			// the millisecond, so the API's can look newer.
+			if sameSettings(section, mappedSection, deviceSection) {
+				log.Printf("Filtering out section %s: the device has the same settings", section.Key)
+				continue
+			}
+
 			// Find the "updated" field for this section
 			var updatedField string
 			for _, mapping := range section.Mappings {
@@ -595,6 +607,27 @@ func (s *SyncService) filterUnchangedSettings(mappedSettings, deviceSettings map
 
 	log.Printf("Filtered settings: %+v", filteredSettings)
 	return filteredSettings
+}
+
+// sameSettings reports whether the settings from the API, keyed by MapKey, are the
+// ones the device has, keyed by APIKey. Only the settings the API gives are compared,
+// as JSON, since they have different types on each side.
+func sameSettings(section Section, apiSettings, deviceSettings map[string]any) bool {
+	for _, mapping := range section.Mappings {
+		if mapping.APIKey == "updated" {
+			continue
+		}
+		apiValue, ok := apiSettings[mapping.MapKey]
+		if !ok {
+			continue
+		}
+		apiJSON, apiErr := json.Marshal(apiValue)
+		deviceJSON, deviceErr := json.Marshal(deviceSettings[mapping.APIKey])
+		if apiErr != nil || deviceErr != nil || !bytes.Equal(apiJSON, deviceJSON) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *SyncService) readCurrentSettings() (map[string]any, error) {
