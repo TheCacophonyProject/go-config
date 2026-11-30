@@ -18,12 +18,16 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 package cacophonyconfigsync
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,15 +68,128 @@ type Mapping struct {
 	ConfigKey string
 	MapKey    string
 	Converter ConverterFunc
+	// Validate checks a value from the API before it is written to the config,
+	// for checks that the config's own validation doesn't make.
+	Validate func(any) error
 }
 
 // Section holds the section name and its mappings
 type Section struct {
-	Name     string
-	Key      string
+	Name string
+	Key  string
+	// Config is a pointer to the section's struct, giving its type.
 	Config   any
 	Updated  time.Time
 	Mappings []Mapping
+	// FromAPI, if set, adjusts the section's settings from the API, keyed by
+	// MapKey, before they are written to the config.
+	FromAPI func(settings map[string]any)
+	// ToAPI, if set, adjusts the section's settings for the API, keyed by
+	// APIKey, given the section's config struct.
+	ToAPI func(config any, settings map[string]any)
+}
+
+// wholeNumberIn validates that a value is a whole number from min to max, since
+// the config would otherwise truncate or wrap it to fit an integer field.
+func wholeNumberIn(min, max float64) func(any) error {
+	return func(value any) error {
+		var f float64
+		v := reflect.ValueOf(value)
+		switch {
+		case v.CanInt():
+			f = float64(v.Int())
+		case v.CanUint():
+			f = float64(v.Uint())
+		case v.CanFloat():
+			f = v.Float()
+		default:
+			return fmt.Errorf("expected a number, got %T", value)
+		}
+		if f != math.Trunc(f) || f < min || f > max {
+			return fmt.Errorf("expected a whole number from %v to %v, got %v", min, max, value)
+		}
+		return nil
+	}
+}
+
+// batteryFromAPI completes battery settings from the API. The web portal leaves
+// out the chemistry or cell count to have the device detect it, so that they
+// are cleared rather than left as they were, and sets the battery as manually
+// configured when either is given, as managementd does.
+func batteryFromAPI(settings map[string]any) {
+	if _, ok := settings["chemistry"]; !ok {
+		settings["chemistry"] = ""
+	}
+	if _, ok := settings["manual-cell-count"]; !ok {
+		settings["manual-cell-count"] = 0
+	}
+	settings["manually-configured"] = !isEmptyValue(settings["chemistry"]) ||
+		!isEmptyValue(settings["manual-cell-count"])
+}
+
+// batteryToAPI only reports the chemistry and cell count when the battery is
+// manually configured, since otherwise the device detects them.
+func batteryToAPI(conf any, settings map[string]any) {
+	if !conf.(*config.Battery).IsManuallyConfigured() {
+		settings["chemistry"] = ""
+		settings["manualCellCount"] = 0
+	}
+}
+
+// oneOf validates that a value is one of the given strings.
+func oneOf(values ...string) func(any) error {
+	return func(value any) error {
+		s, ok := value.(string)
+		if !ok || !slices.Contains(values, s) {
+			return fmt.Errorf("expected one of %q, got %v", values, value)
+		}
+		return nil
+	}
+}
+
+// speciesConfidences validates species with the confidence needed for each, as
+// the API gives them, a map of species names to whole numbers from 0 to 100.
+func speciesConfidences(value any) error {
+	species, ok := value.(map[string]any)
+	if !ok {
+		return fmt.Errorf("expected a map of species to confidences, got %T", value)
+	}
+	validConfidence := wholeNumberIn(0, 100)
+	for animal, confidence := range species {
+		if err := validConfidence(confidence); err != nil {
+			return fmt.Errorf("confidence for %s: %w", animal, err)
+		}
+	}
+	return nil
+}
+
+// trapFromAPI clears the species lists the API leaves out, since the API
+// replaces the whole trap section when it is changed.
+func trapFromAPI(settings map[string]any) {
+	for _, key := range []string{"target-species", "protect-species"} {
+		if _, ok := settings[key]; !ok {
+			settings[key] = map[string]any{}
+		}
+	}
+}
+
+// trapToAPI always reports the default state and both species lists, as the API
+// requires them. The lists are made non-nil so that they aren't left out as empty
+// when uploaded.
+func trapToAPI(conf any, settings map[string]any) {
+	trap := conf.(*config.Trap)
+	if trap.DefaultState == "" {
+		settings["defaultState"] = config.TrapArmed
+	}
+	for apiKey, species := range map[string]map[string]int32{
+		"target":  trap.TargetSpecies,
+		"protect": trap.ProtectSpecies,
+	} {
+		if species == nil {
+			species = map[string]int32{}
+		}
+		settings[apiKey] = species
+	}
 }
 
 // Sections is a slice of Section
@@ -89,6 +206,11 @@ var ConfigSections = Sections{
 				APIKey:    "useLowPowerMode",
 				ConfigKey: "UseLowPowerMode",
 				MapKey:    "use-low-power-mode",
+			},
+			{
+				APIKey:    "instantClassify",
+				ConfigKey: "InstantClassify",
+				MapKey:    "instant-classify",
 			},
 			{
 				APIKey:    "updated",
@@ -112,6 +234,7 @@ var ConfigSections = Sections{
 				APIKey:    "audioSeed",
 				ConfigKey: "AudioSeed",
 				MapKey:    "random-seed",
+				Validate:  wholeNumberIn(0, math.MaxUint32),
 			},
 			{
 				APIKey:    "updated",
@@ -175,6 +298,7 @@ var ConfigSections = Sections{
 				APIKey:    "manualCellCount",
 				ConfigKey: "ManualCellCount",
 				MapKey:    "manual-cell-count",
+				Validate:  wholeNumberIn(0, math.MaxInt32),
 			},
 			{
 				APIKey:    "updated",
@@ -183,10 +307,51 @@ var ConfigSections = Sections{
 				Converter: stringToTimeConverter,
 			},
 		},
+		FromAPI: batteryFromAPI,
+		ToAPI:   batteryToAPI,
+	},
+	{
+		Name:   "trap",
+		Key:    config.TrapKey,
+		Config: &config.Trap{},
+		Mappings: []Mapping{
+			{
+				APIKey:    "enabled",
+				ConfigKey: "Enabled",
+				MapKey:    "enabled",
+			},
+			{
+				APIKey:    "defaultState",
+				ConfigKey: "DefaultState",
+				MapKey:    "default-state",
+				Validate:  oneOf(config.TrapArmed, config.TrapSafe),
+			},
+			{
+				APIKey:    "target",
+				ConfigKey: "TargetSpecies",
+				MapKey:    "target-species",
+				Validate:  speciesConfidences,
+			},
+			{
+				APIKey:    "protect",
+				ConfigKey: "ProtectSpecies",
+				MapKey:    "protect-species",
+				Validate:  speciesConfidences,
+			},
+			{
+				APIKey:    "updated",
+				ConfigKey: "Updated",
+				MapKey:    "updated",
+				Converter: stringToTimeConverter,
+			},
+		},
+		FromAPI: trapFromAPI,
+		ToAPI:   trapToAPI,
 	},
 }
 
 type CacophonyAPIInterface interface {
+	DeviceID() int
 	GetDeviceSettings() (map[string]any, error)
 	UpdateDeviceSettings(settings map[string]any) (map[string]any, error)
 }
@@ -221,9 +386,9 @@ func isNetworkError(err error) bool {
 // connectToAPI will keep trying to make an API client while it is failing
 // because of the internet connection, so that a temporary internet issue
 // doesn't stop the service from starting.
-func connectToAPI() (*api.CacophonyAPI, error) {
+func connectToAPI() (CacophonyAPIInterface, error) {
 	for {
-		apiClient, err := api.New()
+		apiClient, err := newAPIClient()
 		if err == nil {
 			return apiClient, nil
 		}
@@ -233,6 +398,32 @@ func connectToAPI() (*api.CacophonyAPI, error) {
 		log.Warnf("Failed to create API client because of a network issue, trying again in %v: %v", apiErrorRetryInterval, err)
 		time.Sleep(apiErrorRetryInterval)
 	}
+}
+
+// newAPIClient authenticates with the API as the device in the config file.
+var newAPIClient = func() (CacophonyAPIInterface, error) {
+	return api.New()
+}
+
+// checkDeviceID makes a new API client if the device in the config file is not
+// the one the current client is for. Reregistering the device, as Sidekick does
+// when moving it to another group, gives it a new id and password, and the old
+// client would carry on syncing settings with the old device.
+func (s *SyncService) checkDeviceID() error {
+	var device config.Device
+	if err := s.config.Unmarshal(config.DeviceKey, &device); err != nil {
+		return err
+	}
+	if device.ID == s.apiClient.DeviceID() {
+		return nil
+	}
+	log.Infof("Device id changed from %d to %d, authenticating as the new device", s.apiClient.DeviceID(), device.ID)
+	apiClient, err := newAPIClient()
+	if err != nil {
+		return fmt.Errorf("failed to create API client: %w", err)
+	}
+	s.apiClient = apiClient
+	return nil
 }
 
 func NewSyncService() (*SyncService, error) {
@@ -315,10 +506,19 @@ func (s *SyncService) syncSettings() error {
 	}
 	log.Println("Internet connection made")
 	defer cr.Stop()
+	return s.sync()
+}
 
+// sync sends the device's settings to the API, then updates the config with
+// any that are newer on the API.
+func (s *SyncService) sync() error {
 	deviceSettings, err := s.readCurrentSettings()
 	if err != nil {
 		return fmt.Errorf("failed to read current settings: %v", err)
+	}
+	// readCurrentSettings has reloaded the config file.
+	if err := s.checkDeviceID(); err != nil {
+		return err
 	}
 	log.Printf("Device Settings: %+v", deviceSettings)
 
@@ -363,6 +563,16 @@ func (s *SyncService) filterUnchangedSettings(mappedSettings, deviceSettings map
 				continue
 			}
 
+			// Taking the same settings again would only write the config again,
+			// restarting the services that use it. This happens as times are kept
+			// to different precisions: older software writes the config's to the
+			// second, though the device can upload them to the nanosecond, and the
+			// web portal to the millisecond, so the API's can look newer.
+			if sameSettings(section, mappedSection, deviceSection) {
+				log.Printf("Filtering out section %s: the device has the same settings", section.Key)
+				continue
+			}
+
 			// Find the "updated" field for this section
 			var updatedField string
 			for _, mapping := range section.Mappings {
@@ -404,6 +614,27 @@ func (s *SyncService) filterUnchangedSettings(mappedSettings, deviceSettings map
 	return filteredSettings
 }
 
+// sameSettings reports whether the settings from the API, keyed by MapKey, are the
+// ones the device has, keyed by APIKey. Only the settings the API gives are compared,
+// as JSON, since they have different types on each side.
+func sameSettings(section Section, apiSettings, deviceSettings map[string]any) bool {
+	for _, mapping := range section.Mappings {
+		if mapping.APIKey == "updated" {
+			continue
+		}
+		apiValue, ok := apiSettings[mapping.MapKey]
+		if !ok {
+			continue
+		}
+		apiJSON, apiErr := json.Marshal(apiValue)
+		deviceJSON, deviceErr := json.Marshal(deviceSettings[mapping.APIKey])
+		if apiErr != nil || deviceErr != nil || !bytes.Equal(apiJSON, deviceJSON) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *SyncService) readCurrentSettings() (map[string]any, error) {
 	if err := s.config.Reload(); err != nil {
 		return nil, err
@@ -411,12 +642,15 @@ func (s *SyncService) readCurrentSettings() (map[string]any, error) {
 	settings := make(map[string]any)
 
 	for _, section := range ConfigSections {
-		err := s.config.Unmarshal(section.Key, section.Config)
+		// A new struct each time, as unmarshalling leaves fields that aren't in
+		// the config as they were.
+		sectionConfig := reflect.New(reflect.TypeOf(section.Config).Elem()).Interface()
+		err := s.config.Unmarshal(section.Key, sectionConfig)
 		if err != nil {
 			return nil, err
 		}
 
-		sectionData := reflect.ValueOf(section.Config).Elem()
+		sectionData := reflect.ValueOf(sectionConfig).Elem()
 
 		sectionSettings := make(map[string]any)
 		for _, mapping := range section.Mappings {
@@ -426,6 +660,9 @@ func (s *SyncService) readCurrentSettings() (map[string]any, error) {
 			} else {
 				log.Warnf("Field %s not found in section %s\n", mapping.ConfigKey, section.Key)
 			}
+		}
+		if section.ToAPI != nil {
+			section.ToAPI(sectionConfig, sectionSettings)
 		}
 
 		settings[section.Name] = sectionSettings
@@ -470,6 +707,13 @@ func (s *SyncService) mapServerSettingsToConfig(serverSettings map[string]any) m
 						} else {
 							sectionSettings[mapping.MapKey] = value
 						}
+						if mapping.Validate != nil {
+							if err := mapping.Validate(value); err != nil {
+								log.Errorf("Ignoring section %s from the API, invalid %s: %v", section.Name, mapping.APIKey, err)
+								sectionSettings = nil
+								break
+							}
+						}
 					}
 				}
 			}
@@ -477,6 +721,9 @@ func (s *SyncService) mapServerSettingsToConfig(serverSettings map[string]any) m
 
 		// Only add non-empty sections
 		if len(sectionSettings) > 0 {
+			if section.FromAPI != nil {
+				section.FromAPI(sectionSettings)
+			}
 			mappedSettings[section.Key] = sectionSettings
 		}
 	}
@@ -487,13 +734,19 @@ func (s *SyncService) mapServerSettingsToConfig(serverSettings map[string]any) m
 
 func (s *SyncService) updateConfig(settings map[string]any) error {
 	fmt.Printf("Settings: %v\n", settings)
+	// Write the config once, at the end, as services restart or reload on each
+	// change to it.
+	s.config.AutoWrite = false
+	defer func() { s.config.AutoWrite = true }()
 	for _, section := range ConfigSections {
 		if sectionSettings, ok := settings[section.Key]; ok {
 			newConfig := sectionSettings.(map[string]any)
 			fmt.Printf("New config: %v\n", newConfig)
-			err := s.config.SetFromMap(section.Key, newConfig, true)
+			// Invalid settings from the API are left out, keeping the device's,
+			// so that they don't stop the other sections or later syncs.
+			err := s.config.SetFromMap(section.Key, newConfig, false)
 			if err != nil {
-				return fmt.Errorf("failed to set section %s: %v", section.Name, err)
+				log.Errorf("Ignoring section %s from the API, failed to set it: %v", section.Name, err)
 			}
 		}
 	}
@@ -533,23 +786,14 @@ func (s *SyncService) uploadSettingsToAPI(settings map[string]any) (map[string]a
 	return updatedSettings, nil
 }
 
-// isEmptyValue checks if a value is considered empty
+// isEmptyValue checks if a value is considered empty: nil, a zero time, number
+// or string, or an empty slice or map. Booleans are never empty, so false is sent.
 func isEmptyValue(v any) bool {
 	switch value := v.(type) {
 	case nil:
 		return true
-	case string:
-		return value == ""
-	case int, int8, int16, int32, int64:
-		return value == 0
-	case uint, uint8, uint16, uint32, uint64:
-		return value == 0
-	case float32, float64:
-		return value == float32(0)
 	case bool:
 		return false
-	case time.Time:
-		return value.IsZero()
 	case []any:
 		return len(value) == 0
 	case map[string]any:
@@ -565,6 +809,7 @@ var (
 )
 
 type Args struct {
+	SyncDelay time.Duration `arg:"--sync-delay" default:"10s" help:"how long to wait after the config file changes before syncing, restarting if it changes again"`
 	logging.LogArgs
 }
 
@@ -602,7 +847,7 @@ func Run(inputArgs []string, ver string) error {
 	log.Info("Running version: ", version)
 
 	// Making runSyncChannel, string returned is the reason for the sync.
-	runSyncChannel := makeSyncChannel()
+	runSyncChannel := makeSyncChannel(args.SyncDelay)
 
 	syncService, err := NewSyncService()
 	if err != nil {
@@ -654,7 +899,7 @@ func Run(inputArgs []string, ver string) error {
 	}
 }
 
-func makeSyncChannel() chan string {
+func makeSyncChannel(syncDelay time.Duration) chan string {
 	// Make channel that will trigger a sync, the string is the reason for the sync.
 	c := make(chan string, 10)
 
@@ -705,13 +950,13 @@ func makeSyncChannel() chan string {
 		fileChange := false
 		for {
 			// This select with the timeout is used so if the config file is changed, it will wait
-			// 10 seconds before triggering the sync, and any more config changes will restart the timer.
+			// syncDelay before triggering the sync, and any more config changes will restart the timer.
 			// This is so you won't get lots of sync calls when someone is on sidekick and changing the config lots
 			select {
 			case <-fsEvents:
 				fileChange = true
-				log.Info("Config file changes, waiting 10 seconds until triggering sync.")
-			case <-time.After(10 * time.Second):
+				log.Infof("Config file changes, waiting %v until triggering sync.", syncDelay)
+			case <-time.After(syncDelay):
 				if fileChange {
 					log.Info("Triggering sync from config change.")
 					c <- "config file changed"

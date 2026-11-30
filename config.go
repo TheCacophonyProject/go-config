@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"reflect"
 	"strings"
@@ -46,6 +47,10 @@ type Config struct {
 	fileLock  *flock.Flock
 	AutoWrite bool
 	mu        sync.Mutex
+	// unwritten is true when changes have been set in memory but not yet written to the
+	// file. update() leaves the in-memory settings alone until write() or Reload()
+	// clears it.
+	unwritten bool
 }
 
 const (
@@ -290,7 +295,15 @@ func (c *Config) Update() error {
 	// Run actual target function
 	return c.update()
 }
+
+// update re-reads the config file so that changes made by other processes are seen.
+// It does nothing while there are changes that have been set but not yet written
+// (AutoWrite is off): re-reading would replace them with what is on disk, so only the
+// last of several sets made before a Write would survive.
 func (c *Config) update() error {
+	if c.unwritten {
+		return nil
+	}
 	return c.readInConfig()
 }
 
@@ -304,6 +317,7 @@ func (c *Config) Reload() error {
 	c.v = viper.New()
 	c.v.SetFs(fs)
 	c.v.SetConfigFile(configFile)
+	c.unwritten = false
 	return c.readInConfig()
 }
 
@@ -339,7 +353,7 @@ func (c *Config) unset(key string) error {
 		return err
 	}
 	delete(deepestMap, path[len(path)-1])
-	tomlTree, err := toml.TreeFromMap(configMap)
+	configTOML, err := encodeTOML(configMap)
 	if err != nil {
 		return err
 	}
@@ -348,15 +362,11 @@ func (c *Config) unset(key string) error {
 	c.v = viper.New()
 	c.v.SetFs(fs)
 	c.v.SetConfigFile(configFile)
-	var buf bytes.Buffer
-	_, err = tomlTree.WriteTo(&buf)
-	if err != nil {
-		return err
-	}
-	if err := c.v.ReadConfig(bytes.NewReader(buf.Bytes())); err != nil {
+	if err := c.v.ReadConfig(bytes.NewReader(configTOML)); err != nil {
 		return err
 	}
 	c.v.Set(path[0]+".updated", now())
+	c.unwritten = true
 	return nil
 }
 
@@ -427,7 +437,60 @@ func (c *Config) write() error {
 		return err
 	}
 	defer c.fileLock.Unlock()
-	return c.v.WriteConfig()
+	if err := c.writeConfigFile(); err != nil {
+		return err
+	}
+	c.unwritten = false
+	return nil
+}
+
+// writeConfigFile writes the config file as viper does, but keeping fractions of a
+// second in times.
+func (c *Config) writeConfigFile() error {
+	configTOML, err := encodeTOML(c.v.AllSettings())
+	if err != nil {
+		return err
+	}
+	f, err := fs.OpenFile(c.v.ConfigFileUsed(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(configTOML); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// encodeTOML encodes settings as TOML, as viper does, but with times to the
+// nanosecond. go-toml writes them to the second, so a section changed twice in a
+// second, as can happen when a sync takes settings and they are then changed on the
+// device, would be marked as updated at the same time both times.
+func encodeTOML(settings map[string]any) ([]byte, error) {
+	tree, err := toml.TreeFromMap(settings)
+	if err != nil {
+		return nil, err
+	}
+	keepTimeFractions(tree)
+	configTOML, err := tree.ToTomlString()
+	return []byte(configTOML), err
+}
+
+// keepTimeFractions replaces the times in tree with TOML date-times to the
+// nanosecond, which go-toml writes as they are.
+func keepTimeFractions(tree *toml.Tree) {
+	for _, key := range tree.Keys() {
+		switch value := tree.GetPath([]string{key}).(type) {
+		case *toml.Tree:
+			keepTimeFractions(value)
+		case []*toml.Tree:
+			for _, subtree := range value {
+				keepTimeFractions(subtree)
+			}
+		case time.Time:
+			tree.SetPath([]string{key}, []byte(value.Format(time.RFC3339Nano)))
+		}
+	}
 }
 
 func notSectionKeyError(key string) error {
@@ -456,6 +519,7 @@ func (c *Config) validateAndSet(key string, value interface{}) error {
 
 	c.v.Set(key, value)
 	c.v.Set(section+".updated", now())
+	c.unwritten = true
 	return nil
 }
 
